@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>Three.js AR 画板 V4.0 (框选移动缩放)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        #container { position: relative; width: 100vw; height: 100vh; }
+        #video-input {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            object-fit: cover; transform: scaleX(-1); z-index: 0;
+        }
+        /* Three.js 画布层 */
+        #three-canvas {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 1; pointer-events: none;
+        }
+        #ui-layer {
+            position: absolute; top: 10px; left: 10px; z-index: 10;
+            color: #00ffff; font-family: sans-serif; text-shadow: 1px 1px 2px #000; pointer-events: none;
+        }
+        .mode-badge { display: inline-block; padding: 5px 10px; border-radius: 5px; background: rgba(0,0,0,0.7); font-weight: bold;}
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+</head>
+<body>
+
+<div id="container">
+    <video id="video-input" playsinline></video>
+</div>
+
+<div id="ui-layer">
+    <div id="status">初始化 AR 系统...</div>
+    <div style="margin-top:10px;">当前模式: <span id="app-mode" class="mode-badge" style="color:lime">标准模式</span></div>
+    <div id="instructions" style="margin-top:10px; font-size: 14px; opacity: 0.8;">
+        loading...
+    </div>
+</div>
+
+<script>
+    // --- 常量定义 ---
+    const BASE_WIDTH = 1920; const BASE_HEIGHT = 1080;
+    const PINCH_THRESHOLD = 0.05; // 捏合判断阈值
+    const MODES = {
+        STANDARD: 'STANDARD',   // 标准书写/全局缩放
+        SELECTING: 'SELECTING', // 正在拉框
+        FLOATING: 'FLOATING'    // 选区浮动操作中
+    };
+
+    // --- 全局状态变量 ---
+    let currentMode = MODES.STANDARD;
+    let globalScale = 1.0;
+    let lastDrawPos = null;
+    let initialGlobalPinchDist = null; let startGlobalScale = 1.0;
+
+    // 框选相关
+    let isRightPinching = false; let isLeftPinching = false;
+    let selectionStartPoint = null; // 框选起点 (Canvas坐标)
+    let selectionRect = null;       // 最终确定的选区 {x, y, w, h}
+
+    // 浮动层相关
+    let floatingState = {
+        isDragging: false,
+        dragStartOffset: new THREE.Vector2(),
+        initialPinchDist: null,
+        startScale: 1.0
+    };
+
+    // DOM 元素
+    const videoElement = document.getElementById('video-input');
+    const container = document.getElementById('container');
+    const statusText = document.getElementById('status');
+    const modeText = document.getElementById('app-mode');
+    const instrText = document.getElementById('instructions');
+
+    // --- 1. Three.js 场景初始化 ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
+    camera.position.z = 10;
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setClearColor(0x000000, 0);
+    renderer.domElement.id = 'three-canvas';
+    container.appendChild(renderer.domElement);
+
+    // --- 2. 图层创建 ---
+    // 2.1 主绘图层 (底图)
+    const mainCanvas = document.createElement('canvas');
+    mainCanvas.width = BASE_WIDTH; mainCanvas.height = BASE_HEIGHT;
+    const mainCtx = mainCanvas.getContext('2d');
+    const mainTexture = new THREE.CanvasTexture(mainCanvas);
+    mainTexture.minFilter = THREE.LinearFilter;
+    const mainLayerMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.MeshBasicMaterial({ map: mainTexture, transparent: true, depthTest: false })
+    );
+    mainLayerMesh.position.z = 0; // 最底层
+    scene.add(mainLayerMesh);
+
+    // 2.2 选择框UI层 (用于绘制红框)
+    const uiCanvas = document.createElement('canvas');
+    uiCanvas.width = BASE_WIDTH; uiCanvas.height = BASE_HEIGHT;
+    const uiCtx = uiCanvas.getContext('2d');
+    const uiTexture = new THREE.CanvasTexture(uiCanvas);
+    const uiLayerMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.MeshBasicMaterial({ map: uiTexture, transparent: true, depthTest: false })
+    );
+    uiLayerMesh.position.z = 1; // 中间层
+    scene.add(uiLayerMesh);
+
+    // 2.3 浮动内容层 (用于承载抠下来的图)
+    const floatCanvas = document.createElement('canvas');
+    // 初始大小随意，后面会动态调整
+    floatCanvas.width = 100; floatCanvas.height = 100; 
+    const floatCtx = floatCanvas.getContext('2d');
+    const floatTexture = new THREE.CanvasTexture(floatCanvas);
+    floatTexture.minFilter = THREE.LinearFilter;
+    // 初始几何体大小为0，不可见
+    const floatingMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1), 
+        new THREE.MeshBasicMaterial({ map: floatTexture, transparent: true, depthTest: false, side: THREE.DoubleSide })
+    );
+    floatingMesh.position.z = 2; // 最顶层
+    floatingMesh.visible = false; // 默认隐藏
+    scene.add(floatingMesh);
+
+
+    // --- 3. 辅助函数 ---
+    // 更新UI文本
+    function updateUI() {
+        let modeStr = "", color = "", instr = "";
+        switch(currentMode) {
+            case MODES.STANDARD:
+                modeStr = "标准模式"; color = "lime";
+                instr = "👉右手食指:写 | 👈左手食指:擦 | 👐双手:全局缩放 | 👌右手捏合:开始框选"; break;
+            case MODES.SELECTING:
+                modeStr = "框选中..."; color = "orange";
+                instr = "👌保持右手捏合此时拖动 | ✋松开右手:完成框选并浮起"; break;
+            case MODES.FLOATING:
+                modeStr = "浮动操作模式"; color = "magenta";
+                instr = "👌右手捏合拖动浮层 | 👐双手缩放浮层 | 🤛左手捏合一下:确认放下(盖章)"; break;
+        }
+        modeText.innerText = modeStr; modeText.style.color = color; instrText.innerText = instr;
+    }
+    updateUI();
+
+    // 检测捏合 (计算食指指尖8和大拇指指尖4的距离)
+    function checkPinch(handLandmarks) {
+        const p1 = handLandmarks[4]; const p2 = handLandmarks[8];
+        return Math.hypot(p1.x - p2.x, p1.y - p2.y) < PINCH_THRESHOLD;
+    }
+
+    // 坐标转换 (屏幕归一化坐标 -> Canvas像素坐标，考虑了全局缩放)
+    function getCanvasPos(screenX, screenY) {
+        // 1. 镜像反转 X
+        let mirroredX = 1 - screenX;
+        // 2. 转换到相对于中心的坐标 (-0.5 ~ 0.5)
+        let relX = mirroredX - 0.5; let relY = screenY - 0.5;
+        // 3. 逆向应用全局缩放
+        relX /= globalScale; relY /= globalScale;
+        // 4. 还原回 0~1 并映射到 Canvas 尺寸
+        const finalX = (relX + 0.5) * BASE_WIDTH;
+        const finalY = (relY + 0.5) * BASE_HEIGHT;
+        return { x: finalX, y: finalY };
+    }
+    
+    // 将Canvas像素坐标转换为Three.js世界坐标 (用于定位浮动Mesh)
+    function canvasToWorld(cx, cy) {
+        // Canvas (0~W, 0~H) -> NDC (-1~1, 1~-1) -> World (-1~1, 1~-1) (因为正交相机范围是2)
+        const u = cx / BASE_WIDTH; const v = cy / BASE_HEIGHT;
+        const worldX = (u * 2 - 1); 
+        const worldY = -(v * 2 - 1);
+        return new THREE.Vector3(worldX, worldY, floatingMesh.position.z);
+    }
+
+
+    // --- 4. 核心逻辑：状态机与手势处理 ---
+    function onResults(results) {
+        statusText.style.display = 'none';
+        const hands = results.multiHandLandmarks; const handedness = results.multiHandedness;
+        let rightHand = null; let leftHand = null;
+
+        if (hands && handedness) {
+            for (let i = 0; i < hands.length; i++) {
+                const label = handedness[i].label;
+                // 镜像互换：Left label 是用户的右手
+                if (label === 'Left') rightHand = hands[i];
+                if (label === 'Right') leftHand = hands[i];
+            }
+        }
+
+        // 更新捏合状态
+        const rightPinchNow = rightHand ? checkPinch(rightHand) : false;
+        const leftPinchNow = leftHand ? checkPinch(leftHand) : false;
+
+        // --- 状态机转换逻辑 ---
+        switch (currentMode) {
+            case MODES.STANDARD:
+                // 触发框选：右手从没捏合变成捏合
+                if (rightPinchNow && !isRightPinching && rightHand) {
+                    currentMode = MODES.SELECTING;
+                    const pos = getCanvasPos(rightHand[8].x, rightHand[8].y);
+                    selectionStartPoint = pos; // 记录框选起点
+                    updateUI();
+                }
+                break;
+
+            case MODES.SELECTING:
+                // 完成框选：右手松开捏合
+                if (!rightPinchNow && isRightPinching) {
+                    liftSelection(); // 执行“浮起”操作
+                    currentMode = MODES.FLOATING;
+                    // 清空UI选框层
+                    uiCtx.clearRect(0, 0, BASE_WIDTH, BASE_HEIGHT); uiTexture.needsUpdate = true;
+                    updateUI();
+                }
+                break;
+
+            case MODES.FLOATING:
+                 // 确认放下：左手捏合一下（Stamp操作）
+                 // 简单判断：左手从未捏合变捏合，视为确认信号
+                if (leftPinchNow && !isLeftPinching) {
+                    stampSelectionBack(); // 执行“放下”操作
+                    currentMode = MODES.STANDARD;
+                    updateUI();
+                }
+                break;
+        }
+        // 更新上一帧捏合状态
+        isRightPinching = rightPinchNow; isLeftPinching = leftPinchNow;
+
+
+        // --- 各模式下的行为逻辑 ---
+        if (currentMode === MODES.STANDARD) {
+            handleStandardMode(rightHand, leftHand);
+        } 
+        else if (currentMode === MODES.SELECTING) {
+            handleSelectingMode(rightHand);
+        } 
+        else if (currentMode === MODES.FLOATING) {
+            handleFloatingMode(rightHand, leftHand);
+        }
+
+        // 渲染循环
+        renderer.render(scene, camera);
+    }
+
+    // --- 行为逻辑实现 ---
+
+    // A. 标准模式：书写、擦除、全局缩放 (逻辑同V3，略作封装)
+    function handleStandardMode(rightHand, leftHand) {
+        // 双手全局缩放
+        if (rightHand && leftHand && !isRightPinching && !isLeftPinching) {
+            const dist = Math.hypot(rightHand[0].x - leftHand[0].x, rightHand[0].y - leftHand[0].y);
+            if (initialGlobalPinchDist == null) {
+                initialGlobalPinchDist = dist; startGlobalScale = globalScale;
+            } else {
+                const newScale = startGlobalScale * (dist / initialGlobalPinchDist);
+                globalScale = Math.min(Math.max(newScale, 0.5), 5.0);
+                // 应用到主图层和UI图层
+                mainLayerMesh.scale.set(globalScale, globalScale, 1);
+                uiLayerMesh.scale.set(globalScale, globalScale, 1);
+            }
+            lastDrawPos = null;
+        } else { initialGlobalPinchDist = null; }
+
+        // 右手书写 (非捏合状态)
+        if (rightHand && !leftHand && !isRightPinching) {
+            const pos = getCanvasPos(rightHand[8].x, rightHand[8].y);
+            drawOnCanvas(mainCtx, pos, 'write', lastDrawPos);
+            lastDrawPos = pos;
+            mainTexture.needsUpdate = true;
+        } else if (!rightHand) { lastDrawPos = null; }
+
+        // 左手擦除 (非捏合状态)
+        if (leftHand && !rightHand && !isLeftPinching) {
+            const pos = getCanvasPos(leftHand[8].x, leftHand[8].y);
+            drawOnCanvas(mainCtx, pos, 'erase');
+            mainTexture.needsUpdate = true;
+        }
+    }
+
+    // B. 框选模式：绘制UI红框
+    function handleSelectingMode(rightHand) {
+        if (!rightHand || !selectionStartPoint) return;
+        const currentPos = getCanvasPos(rightHand[8].x, rightHand[8].y);
+        
+        // 计算矩形
+        const x = Math.min(selectionStartPoint.x, currentPos.x);
+        const y = Math.min(selectionStartPoint.y, currentPos.y);
+        const w = Math.abs(selectionStartPoint.x - currentPos.x);
+        const h = Math.abs(selectionStartPoint.y - currentPos.y);
+        selectionRect = { x, y, w, h };
+
+        // 在UI层绘制
+        uiCtx.clearRect(0, 0, BASE_WIDTH, BASE_HEIGHT);
+        uiCtx.strokeStyle = 'red';
+        uiCtx.lineWidth = 4 / globalScale; // 线宽随缩放调整
+        uiCtx.setLineDash([10, 5]); // 虚线
+        uiCtx.strokeRect(x, y, w, h);
+        uiTexture.needsUpdate = true;
+    }
+
+    // C. 浮动模式：移动和缩放浮动层
+    function handleFloatingMode(rightHand, leftHand) {
+        if (!floatingMesh.visible) return;
+
+        // 双手缩放浮动层
+        if (rightHand && leftHand) {
+            const dist = Math.hypot(rightHand[0].x - leftHand[0].x, rightHand[0].y - leftHand[0].y);
+            if (floatingState.initialPinchDist == null) {
+                floatingState.initialPinchDist = dist;
+                floatingState.startScale = floatingMesh.scale.x; // 记录当前浮动层的缩放
+            } else {
+                const scaleFactor = dist / floatingState.initialPinchDist;
+                const newScale = floatingState.startScale * scaleFactor;
+                // 应用缩放 (不限制范围，自由缩放)
+                floatingMesh.scale.set(newScale, newScale, 1);
+            }
+            floatingState.isDragging = false; // 缩放时打断拖拽
+        } 
+        // 单手(右手)捏合拖拽
+        else if (rightHand && isRightPinching) {
+            floatingState.initialPinchDist = null; // 重置缩放
+
+            // 将手势位置转换为世界坐标
+            // 注意：这里不需要经过 getCanvasPos 的逆向缩放，因为我们要的是直接操控 World Position
+            // 直接用简单的屏幕映射即可
+            const worldX = (1 - rightHand[8].x) * 2 - 1;
+            const worldY = -(rightHand[8].y * 2 - 1);
+            const currentWorldPos = new THREE.Vector3(worldX, worldY, floatingMesh.position.z);
+
+            if (!floatingState.isDragging) {
+                // 开始拖拽：记录手和Mesh中心的偏移量
+                floatingState.isDragging = true;
+                floatingState.dragStartOffset.subVectors(floatingMesh.position, currentWorldPos);
+            } else {
+                // 拖拽中：位置 = 当前手位置 + 偏移量
+                const newPos = currentWorldPos.add(floatingState.dragStartOffset);
+                floatingMesh.position.set(newPos.x, newPos.y, newPos.z);
+            }
+        } else {
+            // 重置状态
+            floatingState.initialPinchDist = null;
+            floatingState.isDragging = false;
+        }
+    }
+
+
+    // --- 核心操作：浮起 与 放下 ---
+
+    // 操作1：将选区从主画布“浮起”到浮动层
+    function liftSelection() {
+        if (!selectionRect || selectionRect.w < 10 || selectionRect.h < 10) return; // 忽略太小的选区
+
+        const { x, y, w, h } = selectionRect;
+        
+        // 1. 从主画布获取图像数据
+        const imgData = mainCtx.getImageData(x, y, w, h);
+
+        // 2. 清除主画布对应区域 (剪切效果)
+        mainCtx.save();
+        mainCtx.globalCompositeOperation = 'destination-out';
+        mainCtx.fillRect(x, y, w, h);
+        mainCtx.restore();
+        mainTexture.needsUpdate = true;
+
+        // 3. 准备浮动画布
+        floatCanvas.width = w; floatCanvas.height = h;
+        floatCtx.clearRect(0, 0, w, h);
+        floatCtx.putImageData(imgData, 0, 0); // 放入数据
+        floatTexture.needsUpdate = true;
+
+        // 4. 设置浮动Mesh的几何体和位置，使其无缝衔接
+        // 重新创建几何体以匹配选区宽高比
+        floatingMesh.geometry.dispose();
+        // Canvas 像素尺寸映射到 World 尺寸: 像素 / 总宽 * 2
+        const worldW = (w / BASE_WIDTH) * 2;
+        const worldH = (h / BASE_HEIGHT) * 2;
+        floatingMesh.geometry = new THREE.PlaneGeometry(worldW, worldH);
+
+        // 计算中心点的世界坐标
+        const centerX = x + w / 2;
+        const centerY = y + h / 2;
+        const worldPos = canvasToWorld(centerX, centerY);
+
+        // 设置 Mesh 初始状态
+        floatingMesh.position.copy(worldPos);
+        // 关键：浮动Mesh的初始缩放必须继承当前的全局缩放，才能视觉上大小一致
+        floatingMesh.scale.set(globalScale, globalScale, 1);
+        floatingMesh.visible = true;
+    }
+
+    // 操作2：将浮动层“放下”(Stamp) 回主画布
+    function stampSelectionBack() {
+        if (!floatingMesh.visible) return;
+
+        // 这是一个复杂的逆向工程：将 World Space 的 Mesh 映射回 Canvas 像素空间
+
+        // 1. 获取 Mesh 的世界坐标中心和当前的缩放后尺寸
+        const meshPos = floatingMesh.position;
+        const currentMeshScale = floatingMesh.scale.x; // 假设等比缩放 x=y
+        // 几何体原始世界尺寸 (未缩放前)
+        const geoWidth = floatingMesh.geometry.parameters.width;
+        const geoHeight = floatingMesh.geometry.parameters.height;
+        // 实际显示的世界尺寸
+        const finalWorldW = geoWidth * currentMeshScale;
+        const finalWorldH = geoHeight * currentMeshScale;
+
+        // 2. 将世界尺寸转换回 Canvas 像素尺寸
+        // 这里的计算需要非常小心，因为 Mesh 是受 globalScale 和自身 scale 双重影响的视觉结果
+        // 但在 stamp 回去时，我们只需要考虑它相对于底图的大小关系。
+        // 公式：世界尺寸 / 2 * 基准尺寸 / 全局缩放 (因为底图也被缩放了)
+        const targetW = (finalWorldW / 2 * BASE_WIDTH) / globalScale;
+        const targetH = (finalWorldH / 2 * BASE_HEIGHT) / globalScale;
+
+        // 3. 将世界中心坐标转换回 Canvas 像素坐标
+        // 先转回 NDC (-1~1)
+        const ndcX = meshPos.x; const ndcY = -meshPos.y;
+        // NDC -> 0~1
+        let relX = (ndcX + 1) / 2; let relY = (ndcY + 1) / 2;
+        // 转换到相对于中心的坐标并逆向全局缩放
+        relX = (relX - 0.5) / globalScale;
+        relY = (relY - 0.5) / globalScale;
+        // 转回 Canvas 坐标
+        const targetCenterX = (relX + 0.5) * BASE_WIDTH;
+        const targetCenterY = (relY + 0.5) * BASE_HEIGHT;
+        
+        // 计算左上角绘制点
+        const drawX = targetCenterX - targetW / 2;
+        const drawY = targetCenterY - targetH / 2;
+
+        // 4. 绘制回主画布
+        mainCtx.save();
+        // 开启平滑缩放
+        mainCtx.imageSmoothingEnabled = true; mainCtx.imageSmoothingQuality = 'high';
+        // 将浮动 canvas 作为一个图像绘制到主 canvas 上，这会自动处理缩放
+        mainCtx.drawImage(floatCanvas, drawX, drawY, targetW, targetH);
+        mainCtx.restore();
+        mainTexture.needsUpdate = true;
+
+        // 5. 隐藏浮动层
+        floatingMesh.visible = false;
+        selectionRect = null;
+    }
+
+    // 基础绘图函数 (同V3)
+    function drawOnCanvas(targetCtx, pos, mode, lastPosNode) {
+        targetCtx.lineCap = 'round'; targetCtx.lineJoin = 'round';
+        const scaleFactor = globalScale; // 使用当前的全局缩放
+        if (mode === 'write') {
+            targetCtx.globalCompositeOperation = 'source-over';
+            targetCtx.strokeStyle = 'rgba(0, 255, 255, 0.9)';
+            targetCtx.lineWidth = 10 / scaleFactor; 
+            targetCtx.shadowBlur = 15 / scaleFactor; targetCtx.shadowColor = '#00ffff';
+            if (lastPosNode) {
+                targetCtx.beginPath(); targetCtx.moveTo(lastPosNode.x, lastPosNode.y);
+                targetCtx.lineTo(pos.x, pos.y); targetCtx.stroke();
+            }
+        } else {
+            targetCtx.globalCompositeOperation = 'destination-out';
+            targetCtx.shadowBlur = 0; targetCtx.beginPath();
+            targetCtx.arc(pos.x, pos.y, 40 / scaleFactor, 0, Math.PI * 2); targetCtx.fill();
+        }
+    }
+
+    // --- 初始化 ---
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+    hands.onResults(onResults);
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => { await hands.send({image: videoElement}); },
+        width: 1280, height: 720
+    });
+    cameraUtils.start();
+    window.addEventListener('resize', () => {
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+    });
+
+</script>
+</body>
+</html>
